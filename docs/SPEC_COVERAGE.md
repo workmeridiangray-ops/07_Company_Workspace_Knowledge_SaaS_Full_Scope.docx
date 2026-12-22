@@ -30,4 +30,4 @@ Source: `docs/07_Company_Workspace_Knowledge_SaaS_Full_Scope.docx`. Status is as
 2. **Payments:** simulator only. **Email:** needs `RESEND_API_KEY` for verification/reset/invitation delivery; otherwise links are queued in the platform outbox.
 3. **Scheduler:** in-process timers plus `POST /api/jobs`; use the latter from an external cron for multi-instance deployments.
 4. **Legal text, GSTIN/invoice format, data-processing terms** need professional review.
-5. Malware scanning of uploads is type/size/magic-byte only; add a scanner (e.g. ClamAV) if you accept arbitrary public uploads.
+5. **Upload scanning:** every upload gets built-in checks (programs/scripts, macro-enabled Office files, active PDFs, embedded script in images, the EICAR test signature). Set `CLAMD_HOST`/`CLAMD_PORT` to also scan with a ClamAV daemon, and `CLAMD_REQUIRED=1` to reject uploads when the scanner is down. Built-in checks are not a substitute for a real engine if you accept files from untrusted people.

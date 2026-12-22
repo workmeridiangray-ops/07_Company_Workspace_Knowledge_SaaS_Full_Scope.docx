@@ -9,7 +9,7 @@ import { createDatabase, addProp, updateProp, deleteProp, createRecord, updateRe
 import { shareWith, createLink } from '@/lib/svc/collab';
 import { search } from '@/lib/svc/search';
 import { sanitizeBlocks, embedUrl } from '@/lib/blocks';
-import { nextDue, zonedToUtc, utcToZoned, addMonths } from '@/lib/dates';
+import { nextDue, zonedToUtc, utcToZoned, addMonths, todayIn, addDays } from '@/lib/dates';
 import { prorate, entitlementBlock, startCheckout, downgradeImpact, gst, runBillingLifecycle } from '@/lib/billing';
 import { createTask, updateTask, goalProgress, createGoal, updateGoal } from '@/lib/svc/work';
 import { createSop, submitForReview, publish, startRevision, versionInForce, acknowledge } from '@/lib/svc/sop';
@@ -128,11 +128,11 @@ describe('tasks, goals and dates', () => {
 
 describe('controlled SOPs', () => {
   it('versions are immutable and the in-force version is answerable by date', () => {
-    const s = createSop(cA, { title: 'Refunds', templateBody: [{ type: 'p', text: 'v1 text' }] as any }); submitForReview(cA, s, ''); publish(cA, s, { effectiveFrom: new Date().toISOString().slice(0, 10) });
+    const s = createSop(cA, { title: 'Refunds', templateBody: [{ type: 'p', text: 'v1 text' }] as any }); submitForReview(cA, s, ''); publish(cA, s, { effectiveFrom: todayIn('Asia/Kolkata') });
     expect(one<any>('SELECT state, published_version FROM sops WHERE id=?', s)).toMatchObject({ state: 'published', published_version: 1 }); startRevision(cA, s);
     const pg = one<any>('SELECT page_id FROM sops WHERE id=?', s)!.page_id; savePage(cA, pg, { title: 'Refunds', body: [{ type: 'p', text: 'v2 text' }], baseVersion: one<any>('SELECT version FROM pages WHERE id=?', pg)!.version });
-    submitForReview(cA, s, ''); const later = new Date(Date.now() + 2 * 864e5).toISOString().slice(0, 10); publish(cA, s, { effectiveFrom: later });
-    expect(JSON.parse(one<any>('SELECT body FROM sop_versions WHERE sop_id=? AND version=1', s)!.body)[0].text).toBe('v1 text'); expect(versionInForce(s, new Date().toISOString().slice(0, 10))!.version).toBe(1); expect(versionInForce(s, later)!.version).toBe(2);
+    submitForReview(cA, s, ''); const later = addDays(todayIn('Asia/Kolkata'), 2); publish(cA, s, { effectiveFrom: later });
+    expect(JSON.parse(one<any>('SELECT body FROM sop_versions WHERE sop_id=? AND version=1', s)!.body)[0].text).toBe('v1 text'); expect(versionInForce(s, todayIn('Asia/Kolkata'))!.version).toBe(1); expect(versionInForce(s, later)!.version).toBe(2);
   });
   it('locked while in review and four-eyes enforced', () => {
     const s = createSop(cA, { title: 'Locked', templateBody: [{ type: 'p', text: 'x' }] as any }); submitForReview(cA, s, ''); const pg = one<any>('SELECT page_id FROM sops WHERE id=?', s)!.page_id;
@@ -183,5 +183,28 @@ describe('timeline layout', () => {
   it('timeline views require a date property and validate type', () => {
     const d = createDatabase(cA, 'TL', [{ id: 'name', name: 'Name', type: 'text', title: true }]); expect(() => createView(cA, d, 'T', 'timeline', {}, true)).toThrow(/date property/);
     addProp(cA, d, { name: 'Start', type: 'date' }); expect(() => createView(cA, d, 'T', 'timeline', {}, true)).not.toThrow();
+  });
+});
+
+import net from 'node:net';
+import { builtinScan, scanUpload, clamdScan } from '@/lib/scan';
+const EICAR_STR = 'X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*';
+function fakeClamd(reply: string): Promise<{ port: number; close: () => void; got: Buffer[] }> {
+  return new Promise(res => { const got: Buffer[] = []; const srv = net.createServer(s => { s.on('data', d => { got.push(d); if (d.subarray(d.length - 4).equals(Buffer.alloc(4))) s.end(reply + '\0'); }); }); srv.listen(0, '127.0.0.1', () => res({ port: (srv.address() as any).port, close: () => srv.close(), got })); });
+}
+describe('upload scanning', () => {
+  it('built-in checks catch the EICAR test file, programs, macros and active PDFs but pass clean files', () => {
+    expect(builtinScan(Buffer.from(EICAR_STR), 'text/plain')).toMatch(/test signature/); expect(builtinScan(Buffer.from('MZ\x90\x00rest'), 'image/png')).toMatch(/program/); expect(builtinScan(Buffer.from('#!/bin/sh\nrm -rf /'), 'text/plain')).toMatch(/program/);
+    expect(builtinScan(Buffer.from('PK\x03\x04 word/vbaProject.bin'), 'application/vnd.openxmlformats-officedocument.wordprocessingml.document')).toMatch(/macros/); expect(builtinScan(Buffer.from('%PDF-1.4 /OpenAction /JavaScript'), 'application/pdf')).toMatch(/active content/);
+    expect(builtinScan(Buffer.from('%PDF-1.4 plain text document'), 'application/pdf')).toBeNull(); expect(builtinScan(Buffer.from('hello,world\n1,2'), 'text/csv')).toBeNull();
+  });
+  it('talks the clamd INSTREAM protocol and honours its verdict', async () => {
+    const bad = await fakeClamd('stream: Win.Test.EICAR_HDB-1 FOUND'); const r1 = await clamdScan(Buffer.from('payload'), '127.0.0.1', bad.port); expect(r1).toEqual({ clean: false, signature: 'Win.Test.EICAR_HDB-1' }); expect(Buffer.concat(bad.got).toString('latin1')).toContain('zINSTREAM'); bad.close();
+    const good = await fakeClamd('stream: OK'); expect((await clamdScan(Buffer.from('payload'), '127.0.0.1', good.port)).clean).toBe(true); good.close();
+  });
+  it('fails closed when the scanner is required but down, open when optional', async () => {
+    process.env.CLAMD_HOST = '127.0.0.1'; process.env.CLAMD_PORT = '1'; process.env.CLAMD_REQUIRED = '1'; const r = await scanUpload(Buffer.from('fine'), 'text/plain'); expect(r.ok).toBe(false); expect((r as any).retryable).toBe(true);
+    process.env.CLAMD_REQUIRED = '0'; const r2 = await scanUpload(Buffer.from('fine'), 'text/plain'); expect(r2.ok).toBe(true); expect((r2 as any).note).toMatch(/unreachable/);
+    const bad = await fakeClamd('stream: Evil FOUND'); process.env.CLAMD_PORT = String(bad.port); const r3 = await scanUpload(Buffer.from('fine'), 'text/plain'); expect(r3.ok).toBe(false); bad.close(); delete process.env.CLAMD_HOST;
   });
 });

@@ -21,6 +21,7 @@ export function db() {
   _db = new sqlite.DatabaseSync(file);
   _db.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;');
   _db.exec(SCHEMA);
+  try { _db.exec('ALTER TABLE files ADD COLUMN scan TEXT'); } catch { /* column already exists */ }
   ensureBase();
   return _db;
 }

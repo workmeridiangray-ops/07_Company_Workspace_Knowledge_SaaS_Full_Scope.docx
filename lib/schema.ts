@@ -28,6 +28,7 @@ CREATE TABLE IF NOT EXISTS subscriptions(
 CREATE TABLE IF NOT EXISTS invoices(
   id TEXT PRIMARY KEY, ws TEXT NOT NULL, number TEXT UNIQUE NOT NULL, description TEXT, amount INTEGER NOT NULL, tax INTEGER NOT NULL,
   status TEXT NOT NULL, plan_code TEXT, plan_version INTEGER, issued_at TEXT NOT NULL, reference TEXT);
+CREATE TABLE IF NOT EXISTS checkouts(id TEXT PRIMARY KEY, ws TEXT NOT NULL, invoice_id TEXT UNIQUE NOT NULL, kind TEXT NOT NULL, plan_id TEXT, interval TEXT, coupon TEXT, order_id TEXT UNIQUE, status TEXT DEFAULT 'created', payment_ref TEXT, created_by TEXT, created_at TEXT, settled_at TEXT);
 CREATE TABLE IF NOT EXISTS payments(id TEXT PRIMARY KEY, ws TEXT NOT NULL, invoice_id TEXT, amount INTEGER, status TEXT, provider TEXT, reference TEXT, failure TEXT, created_at TEXT);
 CREATE TABLE IF NOT EXISTS payment_methods(id TEXT PRIMARY KEY, ws TEXT NOT NULL, brand TEXT, last4 TEXT, exp TEXT, is_default INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS coupons(id TEXT PRIMARY KEY, code TEXT UNIQUE NOT NULL, percent INTEGER NOT NULL, active INTEGER DEFAULT 1, uses INTEGER DEFAULT 0, max_uses INTEGER);

@@ -27,4 +27,4 @@ PORT=3000 npm run a11y               # axe WCAG 2.x A/AA scan
 ```
 
 ## Before taking real customers
-Integrate a real payment provider (currently simulated), configure email, have the policy pages reviewed, and decide your backup/scale plan - details in `docs/SPEC_COVERAGE.md`.
+Run a Razorpay **test-mode** payment end to end (keys and webhook setup are in `.env.example`; the integration is tested with mocks only), configure email, have the policy pages reviewed, and decide your backup/scale plan - details in `docs/SPEC_COVERAGE.md`.

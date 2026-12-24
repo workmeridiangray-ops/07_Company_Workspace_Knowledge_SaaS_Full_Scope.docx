@@ -82,26 +82,66 @@ export function chargeInvoice(wsId: string, description: string, amount: number,
   insert('payments', { id: id('p_'), ws: wsId, invoice_id: inv, amount: amount + tax, status: status === 'paid' ? 'succeeded' : status, provider, reference: `${provider}_${id().slice(0, 10)}`, failure: fail ? 'Card declined (simulated)' : null, created_at: now() });
   return { invoiceId: inv, status, hasMethod: !!pm };
 }
-export function startCheckout(c: Ctx, planId: string, interval: 'month' | 'year', couponCode?: string | null, opts: { simulateFail?: boolean } = {}) {
+/** Work out what a plan change costs (with proration) without charging anything. */
+export function quoteCheckout(wsId: string, planId: string, interval: 'month' | 'year', couponCode?: string | null) {
   const plan = one<any>('SELECT * FROM plans WHERE id=? AND active=1', planId); if (!plan) throw new Error('That plan is not available.');
   const coupon = findCoupon(couponCode); if (couponCode && !coupon) throw new Error('That coupon is not valid.');
-  const impact = downgradeImpact(c.ws.id, planId); if (impact.length) throw new Error('Cannot switch yet: ' + impact.join(' '));
-  const cur = currentPlan(c.ws.id); const pr = priceFor(plan, interval, coupon);
+  const impact = downgradeImpact(wsId, planId); if (impact.length) throw new Error('Cannot switch yet: ' + impact.join(' '));
+  const cur = currentPlan(wsId); const pr = priceFor(plan, interval, coupon); let amount = pr.amount; let desc = `${plan.name} plan (${interval === 'year' ? 'yearly' : 'monthly'})`;
+  const ps = cur?.sub.period_start ? new Date(cur.sub.period_start) : null; const pe = cur?.sub.period_end ? new Date(cur.sub.period_end) : null;
+  if (cur && cur.sub.status === 'active' && ps && pe && cur.plan.price_month < plan.price_month && cur.sub.interval === interval) { const pro = prorate(interval === 'year' ? cur.plan.price_year : cur.plan.price_month, pr.base, ps, pe); amount = pro.net; desc = `Upgrade to ${plan.name} (prorated)`; }
+  return { plan, coupon, cur, amount, desc };
+}
+/** Make `plan` the workspace's active subscription starting now. */
+function applyPlan(wsId: string, plan: any, interval: string, coupon: any, cur: any) {
+  const start = new Date(); const end = addInterval(start, interval);
+  const fields = { plan_id: plan.id, plan_version: plan.version, interval, status: 'active', period_start: start.toISOString(), period_end: end.toISOString(), grace_until: null, cancel_at_period_end: 0, coupon: coupon?.code ?? null };
+  if (cur) update('subscriptions', cur.sub.id, null, fields); else insert('subscriptions', { id: id('sub_'), ws: wsId, ...fields, seats_extra: 0 });
+  run(`UPDATE workspaces SET status='active' WHERE id=? AND status IN ('trial','past_due','expired')`, wsId); if (coupon) run('UPDATE coupons SET uses=uses+1 WHERE id=?', coupon.id);
+}
+export function startCheckout(c: Ctx, planId: string, interval: 'month' | 'year', couponCode?: string | null, opts: { simulateFail?: boolean } = {}) {
+  const q = quoteCheckout(c.ws.id, planId, interval, couponCode);
   return tx(() => {
-    let amount = pr.amount; let desc = `${plan.name} plan (${interval === 'year' ? 'yearly' : 'monthly'})`;
-    const ps = cur?.sub.period_start ? new Date(cur.sub.period_start) : null; const pe = cur?.sub.period_end ? new Date(cur.sub.period_end) : null;
-    if (cur && cur.sub.status === 'active' && ps && pe && cur.plan.price_month < plan.price_month && cur.sub.interval === interval) {
-      const pro = prorate(interval === 'year' ? cur.plan.price_year : cur.plan.price_month, pr.base, ps, pe); amount = pro.net; desc = `Upgrade to ${plan.name} (prorated)`;
-    }
-    const r = chargeInvoice(c.ws.id, desc, amount, plan, opts);
-    if (r.status === 'failed') { audit(c, 'billing.payment_failed', 'invoice', r.invoiceId, { plan: plan.code }); run(`UPDATE subscriptions SET status='past_due', grace_until=? WHERE ws=?`, new Date(Date.now() + GRACE_DAYS * 864e5).toISOString(), c.ws.id); run(`UPDATE workspaces SET status='past_due' WHERE id=?`, c.ws.id); return { ...r, ok: false }; }
-    const start = new Date(); const end = addInterval(start, interval);
-    const fields = { plan_id: planId, plan_version: plan.version, interval, status: 'active', period_start: start.toISOString(), period_end: end.toISOString(), grace_until: null, cancel_at_period_end: 0, coupon: coupon?.code ?? null };
-    if (cur) update('subscriptions', cur.sub.id, null, fields); else insert('subscriptions', { id: id('sub_'), ws: c.ws.id, ...fields, seats_extra: 0 });
-    run(`UPDATE workspaces SET status='active' WHERE id=? AND status IN ('trial','past_due')`, c.ws.id);
-    if (coupon) run('UPDATE coupons SET uses=uses+1 WHERE id=?', coupon.id);
-    audit(c, 'billing.plan_changed', 'subscription', c.ws.id, { from: cur?.plan.code ?? null, to: plan.code, interval }); return { ...r, ok: true };
+    const r = chargeInvoice(c.ws.id, q.desc, q.amount, q.plan, opts);
+    if (r.status === 'failed') { audit(c, 'billing.payment_failed', 'invoice', r.invoiceId, { plan: q.plan.code }); run(`UPDATE subscriptions SET status='past_due', grace_until=? WHERE ws=?`, new Date(Date.now() + GRACE_DAYS * 864e5).toISOString(), c.ws.id); run(`UPDATE workspaces SET status='past_due' WHERE id=?`, c.ws.id); return { ...r, ok: false }; }
+    applyPlan(c.ws.id, q.plan, interval, q.coupon, q.cur); audit(c, 'billing.plan_changed', 'subscription', c.ws.id, { from: q.cur?.plan.code ?? null, to: q.plan.code, interval }); return { ...r, ok: true };
   });
+}
+// ---------------- online payments (Razorpay): pending invoice -> order -> settled exactly once ----------------
+/** Create a pending invoice + checkout intent for a plan change. The subscription changes only when the payment is confirmed. */
+export function prepareOnlineCheckout(c: Ctx, planId: string, interval: 'month' | 'year', couponCode?: string | null) {
+  const q = quoteCheckout(c.ws.id, planId, interval, couponCode); const total = q.amount + gst(q.amount); if (total < 1) throw new Error('Nothing to pay for this change.');
+  const inv = id('i_'); const cid = id('co_');
+  tx(() => { insert('invoices', { id: inv, ws: c.ws.id, number: nextInvoiceNumber(), description: q.desc, amount: q.amount, tax: gst(q.amount), status: 'pending', plan_code: q.plan.code, plan_version: q.plan.version, issued_at: now(), reference: 'RZP-pending' });
+    insert('checkouts', { id: cid, ws: c.ws.id, invoice_id: inv, kind: 'plan', plan_id: planId, interval, coupon: q.coupon?.code ?? null, order_id: null, status: 'created', created_by: c.user.id, created_at: now() }); });
+  return { invoiceId: inv, checkoutId: cid, total, number: one<any>('SELECT number FROM invoices WHERE id=?', inv)!.number as string };
+}
+/** Prepare payment of an existing pending invoice (e.g. a renewal). */
+export function prepareInvoicePayment(c: Ctx, invoiceId: string) {
+  const inv = one<any>(`SELECT * FROM invoices WHERE id=? AND ws=? AND status IN ('pending','failed')`, invoiceId, c.ws.id); if (!inv) throw new Error('That invoice cannot be paid.');
+  let co = one<any>('SELECT * FROM checkouts WHERE invoice_id=?', invoiceId);
+  if (!co) { const sub = one<any>('SELECT * FROM subscriptions WHERE ws=?', c.ws.id); co = { id: id('co_'), ws: c.ws.id, invoice_id: invoiceId, kind: 'renewal', plan_id: sub?.plan_id, interval: sub?.interval, coupon: sub?.coupon ?? null, order_id: null, status: 'created', created_by: c.user.id, created_at: now() }; insert('checkouts', co); }
+  else if (co.status === 'paid') throw new Error('That invoice is already paid.'); else run(`UPDATE checkouts SET status='created', order_id=NULL WHERE id=?`, co.id);
+  run(`UPDATE invoices SET status='pending' WHERE id=?`, invoiceId); return { invoiceId, checkoutId: co.id, total: inv.amount + inv.tax, number: inv.number as string };
+}
+export function attachOrder(checkoutId: string, orderId: string) { run(`UPDATE checkouts SET order_id=?, status='ordered' WHERE id=? AND status IN ('created','ordered')`, orderId, checkoutId); }
+export function checkoutByOrder(orderId: string) { return one<any>('SELECT * FROM checkouts WHERE order_id=?', orderId); }
+/** Confirm a payment. Idempotent: the Razorpay callback and the webhook can both arrive, in any order, any number of times. */
+export function settleCheckout(orderId: string, paymentRef: string): { settled: boolean; already: boolean; ws?: string } {
+  return tx(() => {
+    const co = one<any>('SELECT * FROM checkouts WHERE order_id=?', orderId); if (!co) throw new Error('Unknown order.');
+    if (co.status === 'paid') return { settled: false, already: true, ws: co.ws };
+    const inv = one<any>('SELECT * FROM invoices WHERE id=?', co.invoice_id)!; run(`UPDATE invoices SET status='paid', reference=? WHERE id=?`, paymentRef, inv.id);
+    run('INSERT INTO payments(id,ws,invoice_id,amount,status,provider,reference,failure,created_at) VALUES(?,?,?,?,?,?,?,?,?)', id('p_'), co.ws, inv.id, inv.amount + inv.tax, 'succeeded', 'razorpay', paymentRef, null, now());
+    const cur = currentPlan(co.ws);
+    if (co.kind === 'plan') { const plan = one<any>('SELECT * FROM plans WHERE id=?', co.plan_id); applyPlan(co.ws, plan, co.interval, findCoupon(co.coupon), cur); }
+    else if (cur) { const start = new Date(cur.sub.period_end); const next = addInterval(start, cur.sub.interval); run(`UPDATE subscriptions SET period_start=?, period_end=?, status='active', grace_until=NULL WHERE ws=?`, start.toISOString(), next.toISOString(), co.ws); run(`UPDATE workspaces SET status='active' WHERE id=? AND status IN ('past_due','suspended','expired')`, co.ws); }
+    run(`UPDATE checkouts SET status='paid', payment_ref=?, settled_at=? WHERE id=?`, paymentRef, now(), co.id); auditSystem(co.ws, 'billing.payment_confirmed', 'invoice', inv.id, { provider: 'razorpay', kind: co.kind }); return { settled: true, already: false, ws: co.ws };
+  });
+}
+export function failCheckout(orderId: string, reason: string) {
+  const co = one<any>('SELECT * FROM checkouts WHERE order_id=?', orderId); if (!co || co.status === 'paid') return; run(`UPDATE checkouts SET status='failed' WHERE id=?`, co.id); run(`UPDATE invoices SET status='failed' WHERE id=?`, co.invoice_id);
+  run('INSERT INTO payments(id,ws,invoice_id,amount,status,provider,reference,failure,created_at) VALUES(?,?,?,?,?,?,?,?,?)', id('p_'), co.ws, co.invoice_id, 0, 'failed', 'razorpay', orderId, reason.slice(0, 200), now()); auditSystem(co.ws, 'billing.payment_failed', 'invoice', co.invoice_id, { provider: 'razorpay' });
 }
 /** Daily lifecycle: trial expiry, renewals, grace expiry. Safe to call repeatedly (idempotent). */
 export function runBillingLifecycle(at = new Date()) {
@@ -110,6 +150,14 @@ export function runBillingLifecycle(at = new Date()) {
   for (const s of all<any>(`SELECT * FROM subscriptions WHERE status='active' AND period_end<?`, t)) {
     if (s.cancel_at_period_end) { run(`UPDATE subscriptions SET status='cancelled' WHERE id=?`, s.id); run(`UPDATE workspaces SET status='expired' WHERE id=?`, s.ws); auditSystem(s.ws, 'billing.cancelled_at_period_end'); continue; }
     const plan = one<any>('SELECT * FROM plans WHERE id=?', s.plan_id); const coupon = findCoupon(s.coupon); const pr = priceFor(plan, s.interval, coupon);
+    if ((process.env.PAYMENT_PROVIDER || 'test') === 'razorpay') {
+      // Online payments need the customer present: raise a pending renewal invoice, ask the owners to pay, and start the grace period.
+      const inv = id('i_'); insert('invoices', { id: inv, ws: s.ws, number: nextInvoiceNumber(), description: `${plan.name} renewal`, amount: pr.amount, tax: gst(pr.amount), status: 'pending', plan_code: plan.code, plan_version: plan.version, issued_at: now(), reference: 'RZP-pending' });
+      insert('checkouts', { id: id('co_'), ws: s.ws, invoice_id: inv, kind: 'renewal', plan_id: s.plan_id, interval: s.interval, coupon: s.coupon, order_id: null, status: 'created', created_by: null, created_at: now() });
+      run(`UPDATE subscriptions SET status='past_due', grace_until=? WHERE id=?`, new Date(at.getTime() + GRACE_DAYS * 864e5).toISOString(), s.id); run(`UPDATE workspaces SET status='past_due' WHERE id=?`, s.ws);
+      for (const o of all<any>(`SELECT m.user_id FROM memberships m JOIN roles r ON r.id=m.role_id WHERE m.ws=? AND m.status='active' AND r.name='Owner'`, s.ws)) insert('notifications', { id: id('n_'), ws: s.ws, user_id: o.user_id, kind: 'reminder', resource_type: 'workspace', resource_id: s.ws, actor: null, read: 0, created_at: now() });
+      auditSystem(s.ws, 'billing.renewal_invoice_raised', 'invoice', inv, { provider: 'razorpay' }); continue;
+    }
     const hasPm = !!one('SELECT 1 FROM payment_methods WHERE ws=?', s.ws);
     if (!hasPm) { run(`UPDATE subscriptions SET status='past_due', grace_until=? WHERE id=?`, new Date(at.getTime() + GRACE_DAYS * 864e5).toISOString(), s.id); run(`UPDATE workspaces SET status='past_due' WHERE id=?`, s.ws); auditSystem(s.ws, 'billing.renewal_failed', 'subscription', s.id); continue; }
     chargeInvoice(s.ws, `${plan.name} renewal`, pr.amount, plan); const ns = new Date(s.period_end);
